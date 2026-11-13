@@ -1,0 +1,18 @@
+,valor
+n_horas_modelado,77692
+media_ret_pct,0.0021491108657059155
+std_ret_pct,0.7093081920425013
+asimetria,-0.10360709627973687
+curtosis_exceso,40.82156162892791
+jarque_bera_p,0.0
+pct_horas_sube,50.55861607372702
+adf_p_logprecio,0.8081231638839366
+adf_p_retornos,0.0
+acf1_ret,-0.021349695811585714
+acf1_absret,0.29515252557069255
+acf24_absret,0.19825632764132903
+banda_95,0.007031822840595082
+corr_logvol_pasada_futura,0.6169682721585418
+horas_|r|>5sd,343
+max_ret_abs_pct,20.548271233530357
+fecha_max_ret_abs,2020-03-13 02:00:00+00:00

@@ -1,0 +1,109 @@
+
+=== Dirección (clasificación) ===
+-- MLP (dirección)
+  época  1  pérdida train 0.6905  val 0.6908
+  época  2  pérdida train 0.6878  val 0.6902
+  época  3  pérdida train 0.6866  val 0.6898
+  época  4  pérdida train 0.6858  val 0.6898
+  época  5  pérdida train 0.6853  val 0.6899
+  época  6  pérdida train 0.6846  val 0.6900
+  época  7  pérdida train 0.6843  val 0.6902
+  época  8  pérdida train 0.6839  val 0.6898
+-- LSTM (dirección)
+  época  1  pérdida train 0.6907  val 0.6908
+  época  2  pérdida train 0.6878  val 0.6895
+  época  3  pérdida train 0.6864  val 0.6891
+  época  4  pérdida train 0.6860  val 0.6890
+  época  5  pérdida train 0.6849  val 0.6888
+  época  6  pérdida train 0.6844  val 0.6898
+  época  7  pérdida train 0.6838  val 0.6893
+  época  8  pérdida train 0.6834  val 0.6898
+  época  9  pérdida train 0.6830  val 0.6898
+-- GRU (dirección)
+  época  1  pérdida train 0.6908  val 0.6905
+  época  2  pérdida train 0.6886  val 0.6901
+  época  3  pérdida train 0.6876  val 0.6899
+  época  4  pérdida train 0.6869  val 0.6895
+  época  5  pérdida train 0.6864  val 0.6890
+  época  6  pérdida train 0.6863  val 0.6892
+  época  7  pérdida train 0.6857  val 0.6894
+  época  8  pérdida train 0.6855  val 0.6888
+  época  9  pérdida train 0.6852  val 0.6897
+  época 10  pérdida train 0.6850  val 0.6893
+  época 11  pérdida train 0.6851  val 0.6893
+  época 12  pérdida train 0.6845  val 0.6890
+
+=== Volatilidad 24h (regresión sobre log-volatilidad) ===
+-- MLP (volatilidad)
+  época  1  pérdida train 0.5492  val 0.4124
+  época  2  pérdida train 0.4643  val 0.3756
+  época  3  pérdida train 0.4472  val 0.3587
+  época  4  pérdida train 0.4358  val 0.3574
+  época  5  pérdida train 0.4289  val 0.3569
+  época  6  pérdida train 0.4249  val 0.3480
+  época  7  pérdida train 0.4187  val 0.3403
+  época  8  pérdida train 0.4139  val 0.3360
+  época  9  pérdida train 0.4117  val 0.3356
+  época 10  pérdida train 0.4080  val 0.3354
+  época 11  pérdida train 0.4041  val 0.3331
+  época 12  pérdida train 0.3998  val 0.3291
+  época 13  pérdida train 0.3975  val 0.3260
+  época 14  pérdida train 0.3961  val 0.3261
+  época 15  pérdida train 0.3923  val 0.3277
+  época 16  pérdida train 0.3901  val 0.3299
+  época 17  pérdida train 0.3877  val 0.3270
+-- LSTM (volatilidad)
+  época  1  pérdida train 0.5688  val 0.3898
+  época  2  pérdida train 0.4380  val 0.3571
+  época  3  pérdida train 0.4163  val 0.3831
+  época  4  pérdida train 0.4067  val 0.3650
+  época  5  pérdida train 0.3982  val 0.3692
+  época  6  pérdida train 0.3924  val 0.3712
+-- GRU (volatilidad)
+  época  1  pérdida train 0.5789  val 0.3979
+  época  2  pérdida train 0.4513  val 0.3600
+  época  3  pérdida train 0.4271  val 0.3688
+  época  4  pérdida train 0.4179  val 0.3648
+  época  5  pérdida train 0.4088  val 0.3579
+  época  6  pérdida train 0.4035  val 0.3614
+  época  7  pérdida train 0.3977  val 0.3675
+  época  8  pérdida train 0.3930  val 0.3575
+  época  9  pérdida train 0.3859  val 0.3522
+  época 10  pérdida train 0.3817  val 0.3688
+  época 11  pérdida train 0.3750  val 0.3587
+  época 12  pérdida train 0.3709  val 0.3690
+  época 13  pérdida train 0.3666  val 0.3772
+                                  accuracy bal_accuracy       MCC       AUC %_predice_sube          MCC_IC95   tiempo_s
+Clase mayoritaria (siempre sube)   0.50137          0.5       0.0       0.5          100.0    [0.000, 0.000]        NaN
+Persistencia (signo última hora)   0.48984     0.489836 -0.020328  0.489836      50.148402  [-0.041, -0.001]        NaN
+Regresión logística               0.521689     0.521564  0.043311  0.530058      54.589041    [0.025, 0.061]        NaN
+SGD (logística online, estático)  0.501598     0.501488  0.002986  0.497513      54.018265   [-0.015, 0.021]        NaN
+MLP                               0.522717     0.522478  0.045657   0.52986      58.732877    [0.024, 0.065]   5.737468
+LSTM                              0.523059     0.523081  0.046169  0.529944      49.200913    [0.024, 0.065]  18.758032
+GRU                               0.521347      0.52121  0.042634  0.530928      55.011416    [0.021, 0.064]  66.662477
+                                               RMSE_log  MAE_log      R2  RMSE_vol_pp  mejora_vs_HAR_%  tiempo_s
+Persistencia (vol. últimas 24h)                  0.5404   0.4235 -0.2200       1.0108         -25.0110       NaN
+Media semanal                                    0.4491   0.3495  0.1577       0.8600          -3.8732       NaN
+HAR (Corsi)                                      0.4323   0.3354  0.2193       0.8271           0.0000       NaN
+Regresión lineal (Ridge, todas las variables)    0.3932   0.3093  0.3543       0.7644           9.0561       NaN
+MLP                                              0.3524   0.2780  0.4812       0.7175          18.4793    5.4904
+LSTM                                             0.3617   0.2839  0.4534       0.7486          16.3250   11.3003
+GRU                                              0.3628   0.2854  0.4501       0.7306          16.0717   63.1384
+
+=== Walk-forward mensual en validación ===
+                n  MCC_logit_estatico  MCC_logit_walkforward  MCC_sgd_online  RMSE_HAR_estatico  RMSE_HAR_walkforward  RMSE_GRU_estatica  RMSE_GRU_incremental
+mes                                                                                                                                                           
+2025-05  480.0000              0.0421                 0.0567          0.0151             0.3706                0.3687             0.3336                0.3336
+2025-06  720.0000              0.0060                 0.0134         -0.0426             0.4046                0.4028             0.4172                0.3926
+2025-07  744.0000              0.0302                 0.0330          0.0063             0.4258                0.4252             0.3584                0.3913
+2025-08  744.0000              0.0691                 0.0644         -0.0533             0.3995                0.3959             0.3466                0.3533
+2025-09  720.0000              0.0997                 0.0965          0.0796             0.4598                0.4581             0.3671                0.3612
+2025-10  744.0000              0.0057                -0.0548          0.0178             0.4013                0.3999             0.3788                0.3718
+2025-11  720.0000              0.0453                 0.0944          0.0143             0.4155                0.4191             0.3424                0.3369
+2025-12  744.0000              0.0590                 0.0452          0.0196             0.5755                0.5659             0.3775                0.4026
+2026-01  744.0000              0.0576                 0.0730          0.0152             0.5062                0.5032             0.3567                0.3486
+2026-02  672.0000              0.0251                 0.0527          0.0573             0.3812                0.3959             0.3214                0.3710
+2026-03  744.0000             -0.0021                -0.0022         -0.0314             0.3210                0.3183             0.2909                0.3092
+2026-04  720.0000              0.1228                 0.0488         -0.0355             0.4092                0.4048             0.4041                0.3969
+2026-05  264.0000              0.0289                 0.1001         -0.0005             0.5204                0.5092             0.4381                0.3791
+MEDIA    673.8462              0.0453                 0.0478          0.0048             0.4301                0.4282             0.3641                0.3652

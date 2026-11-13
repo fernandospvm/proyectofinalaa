@@ -1,0 +1,277 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[spanish,es-tabla]{babel}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{geometry}
+\usepackage{hyperref}
+\geometry{margin=2.2cm}
+\hypersetup{colorlinks=true, linkcolor=blue!50!black, urlcolor=blue!50!black, citecolor=blue!50!black}
+\setlist{itemsep=1pt, topsep=2pt, parsep=0pt}
+\setlength{\parskip}{3pt}
+\graphicspath{{../figuras/}}
+\newcommand{\WF}{\textit{walk-forward}}
+
+\title{\vspace{-1.2cm}Proyecto Final de Aprendizaje Automático:\\
+\large Predicción de la dirección y la volatilidad de Bitcoin con redes recurrentes (LSTM/GRU) y reentrenamiento incremental}
+\author{Fernando San Prudencio Villanueva y Pedro González Santiago\\
+\small Grado en Ingeniería Matemática -- Universidad Francisco de Vitoria}
+\date{\small Curso 2026--2027 \quad·\quad \textbf{Entrega 2: Primer avance del proyecto (13 de noviembre)}}
+
+\begin{document}
+\maketitle
+\vspace{-0.6cm}
+
+\noindent\textbf{Resumen del avance.} Hemos completado la limpieza y agregación de los datos, el análisis
+exploratorio, la ingeniería de características, el esquema de validación sin fuga de información y una primera
+batería de modelos (referencias, regresión logística/lineal, SGD \textit{online}, MLP, LSTM y GRU), además de
+un primer experimento \WF. Resultado principal: la \emph{dirección} horaria apenas es predecible
+(MCC $\approx 0{,}045$, exactitud equilibrada $\approx 52$\,\%), mientras que la \emph{volatilidad} sí lo es y las
+redes mejoran al modelo HAR entre un 16 y un 18\,\% en RMSE, por encima del objetivo del 10\,\% fijado en la propuesta.
+
+\paragraph{Cambios respecto a la propuesta.} (1) Hemos \textbf{eliminado el bosque aleatorio} de las líneas
+base por indicación del profesor, al tratarse de contenido de otra asignatura; lo sustituimos por un MLP y por
+modelos ingenuos. (2) Usamos \textbf{PyTorch} en lugar de TensorFlow/Keras (ver dificultades, §\ref{sec:dif}).
+(3) Corregimos una errata: el proyecto trata \textbf{solo Bitcoin}, no «las dos mayores criptomonedas».
+
+%=====================================================================
+\section{Qué se ha hecho}
+%=====================================================================
+\subsection{Datos y preprocesado}
+El CSV de Kaggle \cite{kaggle} tiene \textbf{7\,819\,438 filas} (un minuto por fila, de 01/01/2012 a 13/11/2026) con
+\textit{Timestamp} UNIX, OHLC y volumen en BTC. No hay marcas de tiempo duplicadas ni minutos ausentes, pero sí
+minutos \emph{rellenados} con volumen cero: el 95\,\% en 2012, el 33\,\% en 2016 y menos del 4\,\% desde 2018.
+Esos minutos no representan negociación real, así que \textbf{el modelado empieza el 1 de enero de 2018}.
+Agregamos a velas horarias (130\,324 horas; $[t, t+1h)$, apertura = primer minuto, cierre = último, volumen = suma)
+y comprobamos la coherencia (ningún $High<Low$, ningún precio $\le 0$). Para no releer el CSV
+(400\,MB, $\sim$1 min) guardamos el resultado en formato Parquet (6\,s).
+
+\subsection{Análisis exploratorio (EDA)}
+Trabajamos con el retorno logarítmico horario $r_t=\ln(P_t/P_{t-1})$ (77\,692 horas desde 2018). Hallazgos (Fig.~\ref{fig:eda}):
+\begin{itemize}
+  \item \textbf{Estacionariedad.} El test ADF no rechaza raíz unitaria en el log-precio ($p=0{,}81$) y sí la rechaza
+  en los retornos ($p<0{,}001$): modelamos retornos, nunca precios.
+  \item \textbf{Colas pesadas.} Curtosis en exceso de 40,8 y Jarque-Bera $p\approx 0$; hay 343 horas con
+  $|r_t|>5\sigma$ (máximo $-20{,}5$\,\% el 13/03/2020). Son movimientos reales, así que no se eliminan; se modela la
+  volatilidad en escala logarítmica y las variables estandarizadas se recortan a $\pm 10$.
+  \item \textbf{Dirección casi impredecible.} Sube el 50,56\,\% de las horas y la autocorrelación de $r_t$ es
+  casi nula ($\rho_1=-0{,}021$; banda del 95\,\%: $\pm 0{,}007$), lo que es coherente con H1 (eficiencia de mercado \cite{fama1970}).
+  \item \textbf{Volatilidad persistente.} La autocorrelación de $|r_t|$ es $0{,}30$ en el retardo 1 y todavía
+  $0{,}15$ a 72\,h (\textit{volatility clustering}); la correlación entre la log-volatilidad de las últimas 24\,h y la
+  de las 24\,h siguientes es $0{,}62$. Esto respalda H3.
+  \item \textbf{Estacionalidad intradía.} La actividad máxima se da hacia las 14--15\,h UTC (apertura de EE.\,UU.),
+  por lo que incluimos la hora y el día de la semana como variables cíclicas ($\sin$/$\cos$).
+\end{itemize}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{fig2_eda.pdf}
+  \vspace{-6mm}
+  \caption{EDA de los retornos horarios (2018--2026). (a) Histograma frente a la normal en escala logarítmica:
+  colas mucho más pesadas. (b) Autocorrelación de $r_t$ (azul, dentro de la banda) y de $|r_t|$ (naranja, persistente).
+  (c) Retorno absoluto medio por hora del día.}
+  \label{fig:eda}
+\end{figure}
+
+\subsection{Ingeniería de características y variables objetivo}
+Todas las variables de la fila $t$ usan solo información disponible al cierre de la hora $t$ (31 en total):
+retornos pasados a 1, 3, 6, 12, 24, 72 y 168\,h y retardos 1--5; volatilidad realizada a 6, 24 y 168\,h; rango
+alto-bajo (Parkinson); RSI(14), MACD relativo, \%B de Bollinger y distancia a las medias de 24 y 168\,h; log-volumen
+y su \textit{z-score} semanal; hora y día cíclicos; y los tres componentes del modelo HAR \cite{corsi2009}
+(log-volatilidad diaria, semanal y mensual). Los dos \textbf{objetivos} son:
+\[
+y^{\text{dir}}_t=\mathbf{1}\{r_{t+1}>0\}, \qquad
+y^{\text{vol}}_t=\ln\sqrt{\textstyle\sum_{k=1}^{24} r_{t+k}^2}\quad\text{(log-volatilidad realizada de las 24\,h siguientes).}
+\]
+
+\subsection{Esquema de validación (sin fuga de información)}
+\textbf{Train}: 01/01/2018--12/05/2025 (64\,k horas); \textbf{validación}: 12 meses siguientes (8\,760\,h);
+\textbf{test}: últimos 6 meses (12/05/2026--fin), \textbf{reservado sin tocar} hasta la entrega final para que la
+evaluación definitiva sea honesta. Además: (i) \textbf{embargo de 24\,h} al final de train, porque $y^{\text{vol}}_t$
+mira 24\,h hacia delante y si no las últimas etiquetas de train contendrían horas de validación \cite{lopezdeprado2018};
+(ii) los escaladores se ajustan \textbf{solo con train}; (iii) la parada temprana de las redes usa el 15\,\% final de
+train, no el periodo de validación.
+
+\subsection{Modelos implementados}
+\begin{itemize}
+  \item \textbf{Referencias ingenuas}: clase mayoritaria («siempre sube»), persistencia (signo de la última hora),
+  persistencia de la volatilidad (la de las últimas 24\,h), media semanal y \textbf{HAR} (regresión lineal sobre
+  las log-volatilidades diaria, semanal y mensual), el modelo de referencia estándar en volatilidad.
+  \item \textbf{Lineales}: regresión logística (dirección), Ridge (volatilidad) y \textbf{SGD con \texttt{partial\_fit}}
+  (logística entrenada \textit{online}).
+  \item \textbf{MLP} (31 entradas $\to$ 64 $\to$ 32 $\to$ 1, ReLU, \textit{dropout} 0,2) sobre las variables tabulares \cite{chollet}.
+  \item \textbf{LSTM y GRU}: cada ejemplo es una ventana de las últimas \textbf{48 horas} con 13 variables por hora;
+  una capa recurrente de 32 unidades lee la ventana hora a hora y el último estado oculto pasa por una capa lineal.
+  Adam ($\eta=10^{-3}$), lotes de 256, máximo 30 épocas con parada temprana (paciencia 4), recorte del gradiente.
+\end{itemize}
+
+\noindent\textbf{Cómo funcionan las LSTM y las GRU.} Una red recurrente simple resume el pasado en un estado
+$h_t=\tanh(Wx_t+Uh_{t-1}+b)$, pero al propagar el error hacia atrás 48 pasos el gradiente se multiplica en
+cada paso por un factor típicamente menor que 1 y se \emph{desvanece}, de modo que la red no aprende de lo
+ocurrido hace muchas horas. La \textbf{LSTM} \cite{hochreiter1997} añade una memoria $c_t$ (una «libreta») y
+tres \emph{puertas}, que son sigmoides con valores entre 0 y 1 que deciden qué fracción dejar pasar:
+\begin{gather*}
+f_t,\,i_t,\,o_t=\sigma(W_\bullet x_t+U_\bullet h_{t-1}+b_\bullet),\qquad g_t=\tanh(W_gx_t+U_gh_{t-1}+b_g),\\
+c_t=f_t\odot c_{t-1}+i_t\odot g_t,\qquad h_t=o_t\odot\tanh(c_t).
+\end{gather*}
+La puerta de olvido $f_t$ decide qué se borra de la libreta, la de entrada $i_t$ cuánto se apunta del candidato
+$g_t$ y la de salida $o_t$ qué parte de la memoria se muestra. Como la memoria se actualiza \emph{sumando},
+$\partial c_t/\partial c_{t-1}=f_t$: si la red aprende $f_t\approx 1$, el gradiente recorre la ventana casi
+intacto ($0{,}95^{48}\approx 0{,}09$ frente a $0{,}5^{48}\approx 10^{-15}$). La \textbf{GRU} \cite{cho2014}
+simplifica la LSTM: un único estado y dos puertas, reinicio $r_t$ (cuánto pasado usar para el candidato) y
+actualización $z_t$ (cuánto conservar):
+$\hat h_t=\tanh(W_hx_t+r_t\odot U_hh_{t-1}+b_h)$, $h_t=(1-z_t)\odot\hat h_t+z_t\odot h_{t-1}$. Tiene 3 bloques de
+pesos en lugar de 4 (4\,545 parámetros frente a 6\,049 en nuestra configuración). Para comprobar que entendemos
+las ecuaciones, las hemos programado con NumPy (\texttt{src/celdas\_desde\_cero.py}) y reproducen la salida de
+\texttt{nn.LSTM}/\texttt{nn.GRU} de PyTorch con un error de $10^{-7}$.
+
+\subsection{Resultados preliminares (periodo de validación)}
+\begin{table}[h]
+\centering\small
+\caption{Dirección de la hora siguiente (8\,760 horas de validación). IC del 95\,\% del MCC por \textit{bootstrap}
+de bloques semanales (500 réplicas). AUC: área bajo la curva ROC.}
+\label{tab:dir}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+Modelo & Exactitud & Exact. equil. & MCC [IC 95\,\%] & AUC & \% «sube» \\
+\midrule
+Clase mayoritaria       & 0,501 & 0,500 & 0,000 & 0,500 & 100,0 \\
+Persistencia (signo)    & 0,490 & 0,490 & $-$0,020 [$-$0,041, $-$0,001] & 0,490 & 50,1 \\
+Regresión logística     & 0,522 & 0,522 & 0,043 [0,025, 0,061] & 0,530 & 54,6 \\
+SGD (logística online)  & 0,502 & 0,501 & 0,003 [$-$0,015, 0,021] & 0,498 & 54,0 \\
+MLP                     & 0,523 & 0,522 & 0,046 [0,024, 0,065] & 0,530 & 58,7 \\
+LSTM                    & \textbf{0,523} & \textbf{0,523} & \textbf{0,046} [0,024, 0,065] & 0,530 & 49,2 \\
+GRU                     & 0,521 & 0,521 & 0,043 [0,021, 0,064] & \textbf{0,531} & 55,0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\caption{Volatilidad realizada de las 24\,h siguientes. RMSE y MAE sobre la log-volatilidad; RMSE (pp) en
+puntos porcentuales de volatilidad; mejora relativa del RMSE frente a HAR.}
+\label{tab:vol}
+\begin{tabular}{lccccc}
+\toprule
+Modelo & RMSE (log) & MAE (log) & $R^2$ & RMSE (pp) & Mejora vs HAR \\
+\midrule
+Persistencia (últimas 24\,h)    & 0,540 & 0,424 & $-$0,220 & 1,01 & $-$25,0\,\% \\
+Media semanal                   & 0,449 & 0,350 & 0,158 & 0,86 & $-$3,9\,\% \\
+HAR (Corsi)                     & 0,432 & 0,335 & 0,219 & 0,83 & --- \\
+Ridge (31 variables)            & 0,393 & 0,309 & 0,354 & 0,76 & 9,1\,\% \\
+MLP                             & \textbf{0,352} & \textbf{0,278} & \textbf{0,481} & \textbf{0,72} & \textbf{18,5\,\%} \\
+LSTM                            & 0,362 & 0,284 & 0,453 & 0,75 & 16,3\,\% \\
+GRU                             & 0,363 & 0,285 & 0,450 & 0,73 & 16,1\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{Lectura de los resultados.}
+\emph{Dirección} (Tabla~\ref{tab:dir}): los modelos con variables (logística, MLP, LSTM, GRU) obtienen un MCC de
+0,04--0,05 cuyo intervalo no contiene el 0, y no es un artefacto de predecir siempre «sube» (la LSTM predice «sube»
+el 49\,\% de las veces). Pero la mejora es mínima y prácticamente igual en un modelo lineal y en uno profundo:
+toda la señal parece lineal y débil, como anticipaba H1. Falta comprobar si sobrevive a comisiones del 0,1\,\%.
+\emph{Volatilidad} (Tabla~\ref{tab:vol}): todos los modelos con variables superan al HAR y las redes lo
+mejoran más de un 10\,\%, lo que apoya H3. Sorprendentemente, el MLP supera a la LSTM/GRU. Nuestra explicación es que
+el MLP recibe directamente la volatilidad de 1 semana y 1 mes, mientras que las redes recurrentes solo ven 48\,h;
+es la primera mejora que vamos a probar.
+\emph{Walk-forward} (Fig.~\ref{fig:wf}): reentrenar cada mes con los últimos 3 años mejora muy poco la logística
+(MCC medio 0,045 $\to$ 0,048) y el HAR (RMSE 0,430 $\to$ 0,428). El ajuste fino mensual de la GRU (2 épocas con los
+últimos 90 días) no mejora a la GRU estática (0,365 frente a 0,364): ayuda en algunos meses (may.\ 2026) y empeora en
+otros (dic.\ 2025). Por ahora no podemos confirmar H2, y diseñar bien este experimento es la prioridad de la siguiente fase.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{fig4_walkforward.pdf}
+  \vspace{-6mm}
+  \caption{Primer experimento \WF{} en los 12 meses de validación. (a) RMSE mensual de la log-volatilidad:
+  HAR y GRU estáticos frente a sus versiones reentrenadas/ajustadas cada mes. (b) MCC mensual de la dirección.}
+  \label{fig:wf}
+\end{figure}
+
+%=====================================================================
+\section{Qué falta por hacer}
+%=====================================================================
+Plan priorizado hasta la entrega final (30 de noviembre). La prioridad P1 es imprescindible para responder a las
+hipótesis y la P2 es ampliación.
+
+\begin{table}[h]
+\centering\small
+\caption{Tareas pendientes, prioridad, responsable y fecha.}
+\label{tab:plan}
+\begin{tabularx}{\textwidth}{c X l l}
+\toprule
+Prio. & Tarea & Resp. & Fechas \\
+\midrule
+P1 & Robustez: repetir las redes con 5 semillas (media $\pm$ desv.) y dar a la LSTM/GRU las variables de largo plazo
+(log-vol semanal/mensual) o una ventana de 168\,h. & Pedro & 14--17 nov \\
+P1 & \textit{Walk-forward} completo para LSTM/GRU: reentrenamiento desde cero con ventana deslizante frente a ajuste fino, con
+frecuencia mensual y semanal; tasa de aprendizaje menor y mezcla de datos antiguos para no «olvidar». & Pedro & 16--21 nov \\
+P1 & \textit{Backtest} con comisión del 0,1\,\% por operación: operar solo si $p>\theta$; retorno, ratio de
+Sharpe y \textit{drawdown} frente a comprar y mantener. & Fernando & 17--21 nov \\
+P2 & Ajuste de hiperparámetros con algoritmo genético (DEAP): ventana, unidades, capas, \textit{dropout},
+tasa de aprendizaje y selección de variables, evaluado en validación. & Pedro / Fernando & 20--24 nov \\
+P2 & Contraste de una muestra de precios con datos públicos de Binance. & Fernando & 20--21 nov \\
+P1 & \textbf{Evaluación final única en test} (6 meses) de los modelos elegidos, con IC \textit{bootstrap} y test de
+Diebold--Mariano para comparar errores de volatilidad. & Ambos & 24--25 nov \\
+P1 & Artículo \LaTeX{} (8--12 pp.), figuras finales, referencias y documentación del repositorio. & Ambos & 24--30 nov \\
+P1 & Diapositivas y ensayo de la defensa (10 min); revisión cruzada del código. & Ambos & 1--3 dic \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%=====================================================================
+\section{Dificultades y cómo las hemos abordado}\label{sec:dif}
+%=====================================================================
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{TensorFlow no es compatible con nuestro Python (3.14).} En lugar de mantener un entorno antiguo,
+  pasamos a \textbf{PyTorch}, que ya figuraba como alternativa en la propuesta. Además nos da control directo sobre
+  el bucle de entrenamiento, que necesitamos para el ajuste fino incremental.
+  \item \textbf{Volumen de datos.} 7,8\,M de filas: el CSV se lee una sola vez y se guarda agregado en Parquet; los
+  datos no se suben a GitHub (el README explica cómo descargarlos).
+  \item \textbf{Calidad de los primeros años.} Gran parte de los minutos anteriores a 2017 son relleno con volumen 0;
+  empezamos en 2018. En horas sin operaciones el precio se arrastra (\textit{forward fill}) sin inventar movimiento.
+  \item \textbf{Fuga de información.} Detectamos que la ventana de 24\,h del objetivo de volatilidad solapaba train
+  con validación; añadimos un embargo de 24\,h. Los escaladores se ajustan solo con train y el test está bloqueado.
+  \item \textbf{Señal muy débil en la dirección (riesgo de engañarnos).} Con un 52\,\% de acierto es fácil ver patrones
+  donde no los hay. Por eso usamos exactitud equilibrada y MCC (no solo exactitud), comparamos con referencias
+  ingenuas, revisamos el porcentaje de predicciones «sube» e intervalos \textit{bootstrap} por bloques, ya que el
+  \textit{bootstrap} ordinario ignoraría la dependencia temporal. Queda pendiente repetir con varias semillas.
+  \item \textbf{El ajuste fino incremental de la GRU no mejora.} Probablemente por ruido (90 días es poco) y por
+  olvido de lo aprendido. Lo abordaremos con las variantes de la Tabla~\ref{tab:plan}. Si aun así no mejora, lo
+  reportaremos como resultado: en este periodo el reentrenamiento no aporta.
+  \item \textbf{Coordinación.} Repositorio común con ramas por tarea y revisión cruzada: cada uno revisa y ejecuta el
+  código del otro para poder defender cualquier parte.
+\end{enumerate}
+
+\paragraph{Repositorio y reproducibilidad.} \sloppy Código en \texttt{src/} (\texttt{datos.py} $\to$ \texttt{features.py}
+$\to$ \texttt{eda.py} $\to$ \texttt{experimentos.py}), con semillas fijas, parámetros centralizados en
+\texttt{config.py}, resultados en \texttt{resultados/} e instrucciones en el \texttt{README}. Todo el pipeline se
+ejecuta en $\sim$6 minutos en CPU. Enlace: \url{https://github.com/USUARIO/REPOSITORIO}.
+
+\paragraph{Uso de IA.} Siguiendo la Sección~5 de la guía del proyecto, declaramos que hemos usado un asistente de IA
+(Claude Opus 5.5, Anthropic) como apoyo para estructurar el código, depurar errores y revisar la redacción. Todo el
+código lo hemos ejecutado y revisado nosotros, los resultados proceden de nuestras ejecuciones y hemos contrastado las
+explicaciones teóricas con las referencias citadas. Una limitación que hemos observado es que el asistente puede
+proponer soluciones que parecen correctas pero introducen fugas de información sutiles, así que las hemos verificado
+una a una.
+
+\vspace{-2mm}
+\begin{thebibliography}{9}\small\setlength{\itemsep}{0pt}
+\bibitem{kaggle} Mczielinski. \textit{Bitcoin Historical Data}. Kaggle. \url{https://www.kaggle.com/datasets/mczielinski/bitcoin-historical-data}.
+\bibitem{hochreiter1997} Hochreiter, S. y Schmidhuber, J. (1997). Long short-term memory. \textit{Neural Computation}, 9(8), 1735--1780.
+\bibitem{cho2014} Cho, K. et al. (2014). Learning phrase representations using RNN encoder-decoder for statistical machine translation. \textit{EMNLP}, 1724--1734.
+\bibitem{corsi2009} Corsi, F. (2009). A simple approximate long-memory model of realized volatility. \textit{Journal of Financial Econometrics}, 7(2), 174--196.
+\bibitem{lopezdeprado2018} López de Prado, M. (2018). \textit{Advances in Financial Machine Learning}. Wiley.
+\bibitem{fama1970} Fama, E. F. (1970). Efficient capital markets: a review of theory and empirical work. \textit{The Journal of Finance}, 25(2), 383--417.
+\bibitem{chollet} Chollet, F. (2021). \textit{Deep Learning with Python} (2.ª ed.). Manning.
+\end{thebibliography}
+\end{document}

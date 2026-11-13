@@ -1,0 +1,10 @@
+# PyTorch (CPU) se instala aparte, ver README:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+pandas>=2.3
+numpy>=2.4
+scikit-learn>=1.8
+scipy>=1.16
+statsmodels>=0.15
+matplotlib>=3.10
+pyarrow>=20
+torch>=2.15
