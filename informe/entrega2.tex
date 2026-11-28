@@ -222,7 +222,7 @@ tasa de aprendizaje y selección de variables, evaluado en validación. & Pedro 
 P2 & Contraste de una muestra de precios con datos públicos de Binance. & Fernando & 20--21 nov \\
 P1 & \textbf{Evaluación final única en test} (6 meses) de los modelos elegidos, con IC \textit{bootstrap} y test de
 Diebold--Mariano para comparar errores de volatilidad. & Ambos & 24--25 nov \\
-P1 & Artículo \LaTeX{} (8--12 pp.), figuras finales, referencias y documentación del repositorio. & Ambos & 24--30 nov \\
+P1 & Artículo \LaTeX{} (8--12 pp.), figuras finales, referencias y documentación del código. & Ambos & 24--30 nov \\
 P1 & Diapositivas y ensayo de la defensa (10 min); revisión cruzada del código. & Ambos & 1--3 dic \\
 \bottomrule
 \end{tabularx}
@@ -248,14 +248,14 @@ P1 & Diapositivas y ensayo de la defensa (10 min); revisión cruzada del código
   \item \textbf{El ajuste fino incremental de la GRU no mejora.} Probablemente por ruido (90 días es poco) y por
   olvido de lo aprendido. Lo abordaremos con las variantes de la Tabla~\ref{tab:plan}. Si aun así no mejora, lo
   reportaremos como resultado: en este periodo el reentrenamiento no aporta.
-  \item \textbf{Coordinación.} Repositorio común con ramas por tarea y revisión cruzada: cada uno revisa y ejecuta el
+  \item \textbf{Coordinación.} Revisión cruzada del código: cada uno revisa y ejecuta el
   código del otro para poder defender cualquier parte.
 \end{enumerate}
 
-\paragraph{Repositorio y reproducibilidad.} \sloppy Código en \texttt{src/} (\texttt{datos.py} $\to$ \texttt{features.py}
+\paragraph{Código y reproducibilidad.} \sloppy El código se entrega en un archivo ZIP. Contiene \texttt{src/} (\texttt{datos.py} $\to$ \texttt{features.py}
 $\to$ \texttt{eda.py} $\to$ \texttt{experimentos.py}), con semillas fijas, parámetros centralizados en
 \texttt{config.py}, resultados en \texttt{resultados/} e instrucciones en el \texttt{README}. Todo el pipeline se
-ejecuta en $\sim$6 minutos en CPU. Enlace: \url{https://github.com/USUARIO/REPOSITORIO}.
+ejecuta en $\sim$6 minutos en CPU.
 
 \paragraph{Uso de IA.} Siguiendo la Sección~5 de la guía del proyecto, declaramos que hemos usado un asistente de IA
 (Claude Opus 5.5, Anthropic) como apoyo para estructurar el código, depurar errores y revisar la redacción. Todo el
