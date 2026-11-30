@@ -3,7 +3,7 @@
 Proyecto final de **Aprendizaje Automático** (Grado en Ingeniería Matemática, UFV, curso 2026–2027).
 Autores: Fernando San Prudencio Villanueva y Pedro González Santiago.
 
-Estado: **Entrega 2 (primer avance, 13 de noviembre)**. El informe está en `informe/entrega2.pdf`.
+Estado: **Base de la Entrega 2 en revisión para la Entrega 3**. El PDF de la Entrega 2 se distribuyó por separado.
 
 ## Qué hace el código
 
@@ -39,7 +39,7 @@ La explicación detallada de cómo funcionan las LSTM y las GRU está en
    python src/experimentos.py   # ~5 min en CPU (--rapido para una prueba de 1 min)
    python src/celdas_desde_cero.py
    ```
-4. Compilar el informe: `cd informe && latexmk -pdf entrega2.tex`.
+4. El artículo LaTeX de la Entrega 3 se añadirá al completar y verificar los experimentos.
 
 Las semillas están fijadas (`config.SEMILLA = 42`). Con PyTorch en CPU los resultados son
 reproducibles en la misma máquina; entre máquinas distintas pueden variar en el tercer decimal.
@@ -60,6 +60,13 @@ data/processed/      parquet intermedios (no versionados, se regeneran)
 src/                 código
 figuras/             figuras generadas
 resultados/          tablas de resultados (.csv) y log de la ejecución
-informe/             informe LaTeX de la entrega 2
+informe/             artículo LaTeX final (pendiente)
 docs/                apuntes (LSTM/GRU)
 ```
+
+## Estado de revisión para la entrega final
+
+- Corregida la actualización temporal del SGD en walk-forward: solo utiliza etiquetas conocidas antes del mes evaluado.
+- Los resultados CSV incluidos corresponden a la Entrega 2 y **no** se han recalculado tras la corrección.
+- Pendiente: ejecutar de nuevo los experimentos con el CSV original, implementar y evaluar el test final y documentar sus métricas.
+- No ejecutar evaluación final sobre test hasta fijar todas las decisiones de modelado con train/validación.
