@@ -1,0 +1,11 @@
+{
+  "fase": "validacion",
+  "rapido": true,
+  "semilla": 42,
+  "inicio_validacion": "2025-05-28 00:00:00+00:00",
+  "inicio_test": "2026-05-28 00:00:00+00:00",
+  "fin_datos": "2026-11-28 04:00:00+00:00",
+  "horizonte_vol_h": 24,
+  "ventana_rnn_h": 48,
+  "nota": "Los resultados PRUEBA no deben incluirse como resultados finales."
+}
