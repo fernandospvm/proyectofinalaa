@@ -92,11 +92,7 @@ def entrenar(modelo: nn.Module, X_tr, y_tr, X_va, y_va, tarea: str,
             suma += l.item() * len(idx)
         modelo.eval()
         with torch.no_grad():
-            suma_va = 0.0
-            for i in range(0, len(Xv), lote):
-                j = slice(i, i + lote)
-                suma_va += perdida(modelo(Xv[j]), yv[j]).item() * len(Xv[j])
-            l_va = suma_va / len(Xv)
+            l_va = perdida(modelo(Xv), yv).item()
         historial.append((suma / len(Xt), l_va))
         if verbose:
             print(f"  época {ep + 1:2d}  pérdida train {suma / len(Xt):.4f}  val {l_va:.4f}")
@@ -113,8 +109,5 @@ def entrenar(modelo: nn.Module, X_tr, y_tr, X_va, y_va, tarea: str,
 @torch.no_grad()
 def predecir(modelo: nn.Module, X: np.ndarray, tarea: str) -> np.ndarray:
     modelo.eval()
-    salidas = []
-    for i in range(0, len(X), 256):
-        salidas.append(modelo(torch.from_numpy(X[i:i + 256])).cpu().numpy())
-    out = np.concatenate(salidas) if salidas else np.empty(0, dtype=np.float32)
-    return 1 / (1 + np.exp(-np.clip(out, -80, 80))) if tarea == "clasificacion" else out
+    out = modelo(torch.from_numpy(X)).numpy()
+    return 1 / (1 + np.exp(-out)) if tarea == "clasificacion" else out

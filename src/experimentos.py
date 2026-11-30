@@ -1,17 +1,19 @@
 """
-Experimentos finales: predicción de dirección y volatilidad de Bitcoin.
+Paso 4: primeros experimentos (Entrega 2).
 
-Ejecutar desde la carpeta repositorio:
-    python src/experimentos.py --rapido
-    python src/experimentos.py --fase validacion
-    python src/experimentos.py --fase todo
+  A) Modelos ESTÁTICOS: se entrenan una vez con train (2018 -> val) y se
+     evalúan en el periodo de validación (12 meses). El test final
+     (últimos 6 meses) no se usa todavía.
+  B) Primer experimento WALK-FORWARD: el periodo de validación se parte en
+     12 meses; antes de predecir cada mes, el modelo se actualiza con los
+     datos disponibles hasta ese momento.
 
-La opción --rapido es solo una prueba técnica (NO resultados del artículo).
-El test se evalúa únicamente con decisiones fijadas tras la validación.
+Uso:
+    python src/experimentos.py            # todo (~10-15 min en CPU)
+    python src/experimentos.py --rapido   # menos épocas, para probar
 """
 import argparse
 import copy
-import json
 import time
 
 import matplotlib
@@ -23,6 +25,7 @@ import torch
 from sklearn.linear_model import LinearRegression, LogisticRegression, Ridge, SGDClassifier
 from sklearn.metrics import (accuracy_score, balanced_accuracy_score, matthews_corrcoef,
                              mean_absolute_error, mean_squared_error, r2_score, roc_auc_score)
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 import config
@@ -30,349 +33,289 @@ from features import FEATURES_SECUENCIA, FEATURES_TABULARES, periodos
 from redes2 import MLP, RedRecurrente, crear_ventanas, entrenar, predecir
 
 HAR = ["log_rv_d", "log_rv_w", "log_rv_m"]
-EMBARGO = config.HORIZONTE_VOL
-LOTE = 256
+EMBARGO = config.HORIZONTE_VOL  # horas que se quitan al final de train (el objetivo mira 24h adelante)
 
 
-def bootstrap_mcc(y, pred, n=300, bloque=168, semilla=42):
-    """IC percentil mediante remuestreo de bloques consecutivos."""
+# ----------------------------------------------------------------------------
+# Métricas
+# ----------------------------------------------------------------------------
+def bootstrap_mcc(y, pred, n=500, bloque=24 * 7, semilla=0):
+    """IC 95 % del MCC con bootstrap por bloques (respeta la dependencia temporal)."""
     rng = np.random.default_rng(semilla)
     N = len(y)
     if N < 2:
-        return (np.nan, np.nan)
+        return [float("nan"), float("nan")]
     bloque = min(bloque, N)
-    valores = []
+    n_bloques = int(np.ceil(N / bloque))
+    vals = []
     for _ in range(n):
-        comienzos = rng.integers(0, N - bloque + 1, size=int(np.ceil(N / bloque)))
-        ids = (comienzos[:, None] + np.arange(bloque)).ravel()[:N]
-        valores.append(matthews_corrcoef(y[ids], pred[ids]))
-    return tuple(np.percentile(valores, [2.5, 97.5]))
+        inicios = rng.integers(0, N - bloque, n_bloques)
+        idx = (inicios[:, None] + np.arange(bloque)).ravel()[:N]
+        vals.append(matthews_corrcoef(y[idx], pred[idx]))
+    return np.percentile(vals, [2.5, 97.5])
 
 
-def metricas_dir(y, prob):
-    pred = (np.asarray(prob) > 0.5).astype(int)
-    y = np.asarray(y).astype(int)
-    ic = bootstrap_mcc(y, pred)
-    return {
-        "accuracy": accuracy_score(y, pred),
-        "bal_accuracy": balanced_accuracy_score(y, pred),
-        "MCC": matthews_corrcoef(y, pred),
-        "AUC": roc_auc_score(y, prob) if len(np.unique(y)) == 2 else np.nan,
-        "MCC_IC95_inf": ic[0],
-        "MCC_IC95_sup": ic[1],
-        "pct_predice_sube": 100 * pred.mean(),
-    }
+def metricas_dir(y, prob, umbral=0.5, ic=True):
+    pred = (prob > umbral).astype(int)
+    m = {"accuracy": accuracy_score(y, pred),
+         "bal_accuracy": balanced_accuracy_score(y, pred),
+         "MCC": matthews_corrcoef(y, pred),
+         "AUC": roc_auc_score(y, prob) if len(np.unique(prob)) > 1 else 0.5,
+         "%_predice_sube": 100 * pred.mean()}
+    if ic:
+        lo, hi = bootstrap_mcc(y.astype(int), pred)
+        m["MCC_IC95"] = f"[{lo:.3f}, {hi:.3f}]"
+    return m
 
 
-def metricas_vol(y, pred):
-    y, pred = np.asarray(y), np.asarray(pred)
-    return {
-        "RMSE_log": float(np.sqrt(mean_squared_error(y, pred))),
-        "MAE_log": float(mean_absolute_error(y, pred)),
-        "R2": float(r2_score(y, pred)),
-        "RMSE_vol_pp": float(100 * np.sqrt(mean_squared_error(np.exp(y), np.exp(pred)))),
-    }
+def metricas_vol(y_log, pred_log):
+    return {"RMSE_log": np.sqrt(mean_squared_error(y_log, pred_log)),
+            "MAE_log": mean_absolute_error(y_log, pred_log),
+            "R2": r2_score(y_log, pred_log),
+            # RMSE en la escala original de volatilidad (puntos porcentuales)
+            "RMSE_vol_pp": 100 * np.sqrt(mean_squared_error(np.exp(y_log), np.exp(pred_log)))}
 
 
-def guardar_csv(tabla, nombre):
-    tabla.to_csv(config.DIR_RESULTADOS / nombre, index=True)
+# ----------------------------------------------------------------------------
+# A) Experimentos estáticos
+# ----------------------------------------------------------------------------
+def preparar(f):
+    ini, ini_val, ini_test = periodos(f.index)
+    tr = (f.index >= ini) & (f.index < ini_val - pd.Timedelta(hours=EMBARGO))
+    va = (f.index >= ini_val) & (f.index < ini_test)
+    return tr, va, ini_val, ini_test
 
 
-def limites(f):
-    _, inicio_val, inicio_test = periodos(f.index)
-    return inicio_val, inicio_test
+def estaticos(f, rapido=False):
+    tr, va, *_ = preparar(f)
+    Xtr, Xva = f.loc[tr, FEATURES_TABULARES].values, f.loc[va, FEATURES_TABULARES].values
+    ydir_tr, ydir_va = f.loc[tr, "y_dir"].values, f.loc[va, "y_dir"].values
+    yv_tr, yv_va = f.loc[tr, "y_logvol"].values, f.loc[va, "y_logvol"].values
 
-
-def datos_entrenamiento(f, inicio_eval):
-    """Embargo temporal: etiqueta de volatilidad t usa t+1 ... t+24."""
-    tr = (f.index >= pd.Timestamp(config.INICIO_MODELADO, tz="UTC")) & (
-        f.index < inicio_eval - pd.Timedelta(hours=EMBARGO))
-    if tr.sum() < 500:
-        raise ValueError("Entrenamiento insuficiente.")
-    return tr
-
-
-def entrenar_red(nombre, tarea, Xtr, ytr, Xeval, epocas, semilla):
-    config.fijar_semillas(semilla)
-    if nombre == "MLP":
-        modelo = MLP(Xtr.shape[-1])
-    else:
-        modelo = RedRecurrente(nombre.lower(), Xtr.shape[-1])
-    # Validación interna cronológica, también con embargo entre train e interna.
-    corte = int(0.85 * len(Xtr))
-    fin_train = corte - EMBARGO
-    if fin_train <= 0 or len(Xtr) - corte < 10:
-        raise ValueError("No hay suficientes observaciones para validación interna.")
-    modelo, historial = entrenar(
-        modelo, Xtr[:fin_train], ytr[:fin_train],
-        Xtr[corte:], ytr[corte:], tarea,
-        epocas=epocas, lote=LOTE, verbose=False)
-    return modelo, predecir(modelo, Xeval, tarea), historial
-
-
-def estaticos(f, inicio_eval, fin_eval, etiqueta, rapido=False, semilla=42):
-    """Ajusta SOLO con datos previos al periodo y predice el periodo completo."""
-    tr = datos_entrenamiento(f, inicio_eval)
-    ev = (f.index >= inicio_eval) & (f.index < fin_eval)
-    if not ev.any():
-        raise ValueError(f"No hay observaciones para {etiqueta}")
-    Xtr = f.loc[tr, FEATURES_TABULARES].to_numpy()
-    Xev = f.loc[ev, FEATURES_TABULARES].to_numpy()
-    esc = StandardScaler().fit(Xtr)
+    esc = StandardScaler().fit(Xtr)                     # SOLO con train
     Ztr = np.clip(esc.transform(Xtr), -10, 10).astype(np.float32)
-    Zev = np.clip(esc.transform(Xev), -10, 10).astype(np.float32)
-    Sraw = f[FEATURES_SECUENCIA].to_numpy()
-    esc_s = StandardScaler().fit(Sraw[tr])
-    S = np.clip(esc_s.transform(Sraw), -10, 10).astype(np.float32)
-    posiciones = np.arange(len(f))
-    L = config.VENTANA_RNN
-    itr = posiciones[tr]
-    itr = itr[itr >= L - 1]
-    iev = posiciones[ev]
-    Wtr = crear_ventanas(S, itr, L)
-    Wev = crear_ventanas(S, iev, L)
-    ydir_tr = f.loc[tr, "y_dir"].to_numpy()
-    ydir_ev = f.loc[ev, "y_dir"].to_numpy()
-    yvol_tr = f.loc[tr, "y_logvol"].to_numpy()
-    yvol_ev = f.loc[ev, "y_logvol"].to_numpy()
-    ydir_w = f["y_dir"].to_numpy()[itr]
-    yvol_w = f["y_logvol"].to_numpy()[itr]
-    epocas = 2 if rapido else 30
+    Zva = np.clip(esc.transform(Xva), -10, 10).astype(np.float32)
 
-    pred_dir = {
-        "Siempre sube": np.ones(len(iev)),
-        "Persistencia": (f.loc[ev, "ret_1h"].to_numpy() > 0).astype(float),
-    }
-    logit = LogisticRegression(C=1.0, max_iter=2000).fit(Ztr, ydir_tr)
-    pred_dir["Regresion_logistica"] = logit.predict_proba(Zev)[:, 1]
-    sgd = SGDClassifier(loss="log_loss", alpha=1e-4, random_state=semilla)
-    for _ in range(5):
-        sgd.partial_fit(Ztr, ydir_tr, classes=np.array([0., 1.]))
-    pred_dir["SGD"] = sgd.predict_proba(Zev)[:, 1]
-
-    modelos = {}
-    tiempos = {}
-    for nombre in ["MLP", "LSTM", "GRU"]:
-        a, b, y = (Ztr, Zev, ydir_tr) if nombre == "MLP" else (Wtr, Wev, ydir_w)
-        print(f"  {etiqueta}: {nombre} direccion")
-        t0 = time.time()
-        modelo, pred, _ = entrenar_red(nombre, "clasificacion", a, y, b, epocas, semilla)
-        pred_dir[nombre] = pred
-        tiempos["direccion_" + nombre] = time.time() - t0
-        modelos["direccion_" + nombre] = modelo
-
-    pred_vol = {
-        "Persistencia": f.loc[ev, "log_rv_d"].to_numpy(),
-        "Media_semanal": f.loc[ev, "log_rv_w"].to_numpy(),
-    }
-    har = LinearRegression().fit(f.loc[tr, HAR].to_numpy(), yvol_tr)
-    pred_vol["HAR"] = har.predict(f.loc[ev, HAR].to_numpy())
-    ridge = Ridge(alpha=1.0).fit(Ztr, yvol_tr)
-    pred_vol["Ridge"] = ridge.predict(Zev)
-    mu, sd = float(yvol_tr.mean()), float(yvol_tr.std())
-    if sd <= 0:
-        raise ValueError("Desviacion tipica nula en objetivo de volatilidad.")
-    for nombre in ["MLP", "LSTM", "GRU"]:
-        a, b, y = (Ztr, Zev, yvol_tr) if nombre == "MLP" else (Wtr, Wev, yvol_w)
-        print(f"  {etiqueta}: {nombre} volatilidad")
-        t0 = time.time()
-        modelo, pred, _ = entrenar_red(
-            nombre, "regresion", a, (y - mu) / sd, b, epocas, semilla)
-        pred_vol[nombre] = pred * sd + mu
-        tiempos["volatilidad_" + nombre] = time.time() - t0
-        modelos["volatilidad_" + nombre] = modelo
-
-    rd = pd.DataFrame({k: metricas_dir(ydir_ev, v) for k, v in pred_dir.items()}).T
-    rv = pd.DataFrame({k: metricas_vol(yvol_ev, v) for k, v in pred_vol.items()}).T
-    referencia = rv.loc["HAR", "RMSE_log"]
-    rv["mejora_vs_HAR_pct"] = 100 * (1 - rv["RMSE_log"] / referencia)
-    for k, t in tiempos.items():
-        tarea, nombre = k.split("_", 1)
-        (rd if tarea == "direccion" else rv).loc[nombre, "tiempo_s"] = t
-    sufijo = "_PRUEBA" if rapido else ""
-    guardar_csv(rd, f"direccion_{etiqueta}{sufijo}.csv")
-    guardar_csv(rv, f"volatilidad_{etiqueta}{sufijo}.csv")
-    predicciones = pd.DataFrame(index=f.index[ev])
-    predicciones.index.name = "fecha"
-    predicciones["y_dir"] = ydir_ev
-    predicciones["y_logvol"] = yvol_ev
-    predicciones["retorno_siguiente"] = f.loc[ev, "y_ret_sig"].to_numpy()
-    for nombre, pred in pred_dir.items():
-        predicciones["dir_" + nombre] = pred
-    for nombre, pred in pred_vol.items():
-        predicciones["vol_" + nombre] = pred
-    guardar_csv(predicciones, f"predicciones_{etiqueta}{sufijo}.csv")
-    print("\nDIRECCION", etiqueta, "\n", rd.round(4).to_string())
-    print("\nVOLATILIDAD", etiqueta, "\n", rv.round(4).to_string())
-
-    fig, ax = plt.subplots(figsize=(9, 3))
-    ax.plot(predicciones.index, 100 * np.exp(yvol_ev), label="Real", lw=0.6)
-    ax.plot(predicciones.index, 100 * np.exp(pred_vol["HAR"]), label="HAR", lw=0.8)
-    ax.plot(predicciones.index, 100 * np.exp(pred_vol["GRU"]), label="GRU", lw=0.8)
-    ax.set_ylabel("Volatilidad futura 24h (%)")
-    ax.legend()
-    fig.autofmt_xdate()
-    fig.tight_layout()
-    fig.savefig(config.DIR_FIGURAS / f"volatilidad_{etiqueta}{sufijo}.pdf")
-    plt.close(fig)
-    return {
-        "esc": esc, "S": S, "logit": logit, "sgd": sgd, "har": har,
-        "gru": modelos["volatilidad_GRU"], "mu": mu, "sd": sd,
-        "predicciones": predicciones, "metricas_dir": rd, "metricas_vol": rv,
-    }
-
-
-def walk_forward(f, artefactos, inicio, fin, etiqueta, rapido=False):
-    """Predicción mensual y actualización usando SOLO etiquetas ya conocidas."""
-    fechas = [inicio]
-    fechas += list(pd.date_range(inicio.normalize() + pd.offsets.MonthBegin(1),
-                                 fin, freq="MS", tz="UTC"))
-    fechas = sorted(set([d for d in fechas if inicio < d < fin] + [inicio, fin]))
-    S, esc, L = artefactos["S"], artefactos["esc"], config.VENTANA_RNN
+    # Ventanas para las redes recurrentes (se escalan también solo con train)
+    S = f[FEATURES_SECUENCIA].values
+    esc_s = StandardScaler().fit(S[tr])
+    S = np.clip(esc_s.transform(S), -10, 10).astype(np.float32)
     pos = np.arange(len(f))
-    gru_est = copy.deepcopy(artefactos["gru"])
-    gru_inc = copy.deepcopy(artefactos["gru"])
-    sgd = copy.deepcopy(artefactos["sgd"])
-    optim = torch.optim.Adam(gru_inc.parameters(), lr=3e-4)
-    perdida = torch.nn.MSELoss()
-    mu, sd = artefactos["mu"], artefactos["sd"]
-    ultimo_sgd = inicio - pd.Timedelta(hours=EMBARGO)
+    L = config.VENTANA_RNN
+    i_tr = pos[tr][pos[tr] >= L - 1]
+    i_va = pos[va]
+    Wtr, Wva = crear_ventanas(S, i_tr, L), crear_ventanas(S, i_va, L)
+    ydir_tr_w, yv_tr_w = f["y_dir"].values[i_tr], f["y_logvol"].values[i_tr]
+
+    # Validación interna para parada temprana: el 15 % final de train
+    def corte(n):
+        return int(n * 0.85)
+
+    epocas = 3 if rapido else 30
+    res_dir, res_vol, preds = {}, {}, {}
+
+    # ------------------------- DIRECCIÓN -------------------------
+    print("\n=== Dirección (clasificación) ===")
+    res_dir["Clase mayoritaria (siempre sube)"] = metricas_dir(ydir_va, np.ones_like(ydir_va))
+    persist = (f.loc[va, "ret_1h"].values > 0).astype(float)
+    res_dir["Persistencia (signo última hora)"] = metricas_dir(ydir_va, persist)
+
+    logit = LogisticRegression(C=1.0, max_iter=2000).fit(Ztr, ydir_tr)
+    res_dir["Regresión logística"] = metricas_dir(ydir_va, logit.predict_proba(Zva)[:, 1])
+
+    sgd = SGDClassifier(loss="log_loss", alpha=1e-4, random_state=config.SEMILLA)
+    for _ in range(5):                       # 5 pasadas por train con partial_fit
+        sgd.partial_fit(Ztr, ydir_tr, classes=[0.0, 1.0])
+    res_dir["SGD (logística online, estático)"] = metricas_dir(ydir_va, sgd.predict_proba(Zva)[:, 1])
+
+    for nombre, construir, Xa, Xb, ya in [
+        ("MLP", lambda: MLP(Ztr.shape[1]), Ztr, Zva, ydir_tr),
+        ("LSTM", lambda: RedRecurrente("lstm", S.shape[1]), Wtr, Wva, ydir_tr_w),
+        ("GRU", lambda: RedRecurrente("gru", S.shape[1]), Wtr, Wva, ydir_tr_w),
+    ]:
+        config.fijar_semillas()
+        print(f"-- {nombre} (dirección)")
+        t0 = time.time()
+        c = corte(len(Xa))
+        m, _ = entrenar(construir(), Xa[:c], ya[:c], Xa[c:], ya[c:], "clasificacion", epocas=epocas)
+        res_dir[nombre] = metricas_dir(ydir_va, predecir(m, Xb, "clasificacion"))
+        res_dir[nombre]["tiempo_s"] = time.time() - t0
+
+    # ------------------------- VOLATILIDAD -------------------------
+    print("\n=== Volatilidad 24h (regresión sobre log-volatilidad) ===")
+    res_vol["Persistencia (vol. últimas 24h)"] = metricas_vol(yv_va, f.loc[va, "log_rv_d"].values)
+    res_vol["Media semanal"] = metricas_vol(yv_va, f.loc[va, "log_rv_w"].values)
+    har = LinearRegression().fit(f.loc[tr, HAR].values, yv_tr)
+    preds["HAR"] = har.predict(f.loc[va, HAR].values)
+    res_vol["HAR (Corsi)"] = metricas_vol(yv_va, preds["HAR"])
+    ridge = Ridge(alpha=1.0).fit(Ztr, yv_tr)
+    res_vol["Regresión lineal (Ridge, todas las variables)"] = metricas_vol(yv_va, ridge.predict(Zva))
+
+    # Las redes aprenden el objetivo estandarizado y luego se deshace el cambio
+    mu, sd = yv_tr.mean(), yv_tr.std()
+    modelos_vol = {}
+    for nombre, construir, Xa, Xb, ya in [
+        ("MLP", lambda: MLP(Ztr.shape[1]), Ztr, Zva, yv_tr),
+        ("LSTM", lambda: RedRecurrente("lstm", S.shape[1]), Wtr, Wva, yv_tr_w),
+        ("GRU", lambda: RedRecurrente("gru", S.shape[1]), Wtr, Wva, yv_tr_w),
+    ]:
+        config.fijar_semillas()
+        print(f"-- {nombre} (volatilidad)")
+        t0 = time.time()
+        yz = (ya - mu) / sd
+        c = corte(len(Xa))
+        m, hist = entrenar(construir(), Xa[:c], yz[:c], Xa[c:], yz[c:], "regresion", epocas=epocas)
+        preds[nombre] = predecir(m, Xb, "regresion") * sd + mu
+        res_vol[nombre] = metricas_vol(yv_va, preds[nombre])
+        res_vol[nombre]["tiempo_s"] = time.time() - t0
+        modelos_vol[nombre] = m
+
+    ref = res_vol["HAR (Corsi)"]["RMSE_log"]
+    for k in res_vol:
+        res_vol[k]["mejora_vs_HAR_%"] = 100 * (1 - res_vol[k]["RMSE_log"] / ref)
+
+    d = pd.DataFrame(res_dir).T
+    v = pd.DataFrame(res_vol).T
+    d.to_csv(config.DIR_RESULTADOS / "direccion_validacion.csv")
+    v.to_csv(config.DIR_RESULTADOS / "volatilidad_validacion.csv")
+    print(d.round(4).to_string())
+    print(v.round(4).to_string())
+
+    # Figura: volatilidad real vs predicha (GRU y HAR) en validación
+    fig, ax = plt.subplots(figsize=(7.2, 2.3))
+    idx = f.index[va]
+    ax.plot(idx, 100 * np.exp(yv_va), color="#999999", lw=0.6, label="Real")
+    ax.plot(idx, 100 * np.exp(preds["HAR"]), color="#d9822b", lw=0.8, label="HAR")
+    ax.plot(idx, 100 * np.exp(preds["GRU"]), color="#1f5f99", lw=0.8, label="GRU")
+    ax.set_ylabel("Vol. 24h siguiente (%)")
+    ax.legend(ncol=3, fontsize=7, frameon=False)
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(config.DIR_FIGURAS / "fig3_vol_validacion.pdf")
+    plt.close(fig)
+
+    return {"esc": esc, "esc_s": esc_s, "S": S, "modelo_gru_vol": modelos_vol["GRU"],
+            "mu": mu, "sd": sd, "logit": logit, "sgd": sgd, "har": har}
+
+
+# ----------------------------------------------------------------------------
+# B) Primer experimento walk-forward (estático vs. incremental)
+# ----------------------------------------------------------------------------
+def walk_forward(f, art, rapido=False, anios_ventana=3):
+    tr, va, ini_val, ini_test = preparar(f)
+    meses = pd.date_range(ini_val, ini_test, freq="MS", tz="UTC")
+    meses = [ini_val] + [m for m in meses if ini_val < m < ini_test] + [ini_test]
+    esc, S, L = art["esc"], art["S"], config.VENTANA_RNN
+    pos = np.arange(len(f))
+    sgd = copy.deepcopy(art["sgd"])   # copia: el SGD estático de A no se modifica
+    mu, sd = art["mu"], art["sd"]
     filas = []
-    predicciones = []
-
-    for a, b in zip(fechas[:-1], fechas[1:]):
-        conocido = a - pd.Timedelta(hours=EMBARGO)
-        bloque = (f.index >= a) & (f.index < b)
-        if not bloque.any():
-            continue
-        nuevos = (f.index >= ultimo_sgd) & (f.index < conocido)
+    ultimo_sgd = ini_val
+    for a, b in zip(meses[:-1], meses[1:]):
+        # Actualizar solo con etiquetas ya observables al inicio del mes.
+        # Se excluyen las 24 horas previas por el objetivo futuro de volatilidad.
+        limite_conocido = a - pd.Timedelta(hours=EMBARGO)
+        nuevos = (f.index >= ultimo_sgd) & (f.index < limite_conocido)
         if nuevos.any():
-            Zn = np.clip(
-    esc.transform(f.loc[nuevos, FEATURES_TABULARES]),
-    -10, 10
-).astype(np.float32)
-            sgd.partial_fit(Zn, f.loc[nuevos, "y_dir"].to_numpy())
-            ultimo_sgd = conocido
+            X_nuevos = np.clip(esc.transform(f.loc[nuevos, FEATURES_TABULARES].values), -10, 10).astype(np.float32)
+            sgd.partial_fit(X_nuevos, f.loc[nuevos, "y_dir"].values)
+            ultimo_sgd = limite_conocido
+        bloque = (f.index >= a) & (f.index < b)
+        # Datos "conocidos" antes de empezar el mes (con embargo de 24 h)
+        hasta = a - pd.Timedelta(hours=EMBARGO)
+        ventana = (f.index >= hasta - pd.DateOffset(years=anios_ventana)) & (f.index < hasta)
+        X_b = np.clip(esc.transform(f.loc[bloque, FEATURES_TABULARES].values), -10, 10).astype(np.float32)
+        yd_b, yv_b = f.loc[bloque, "y_dir"].values, f.loc[bloque, "y_logvol"].values
+        fila = {"mes": a.strftime("%Y-%m"), "n": int(bloque.sum())}
 
-        # Ventana de tres años; embargo también antes de cada ajuste.
-        ventana = (f.index >= conocido - pd.DateOffset(years=3)) & (f.index < conocido)
-        Xw = f.loc[ventana, FEATURES_TABULARES].to_numpy()
-        Xb = f.loc[bloque, FEATURES_TABULARES].to_numpy()
-        esc_w = StandardScaler().fit(Xw)
-        lw = LogisticRegression(max_iter=2000).fit(
-            esc_w.transform(Xw), f.loc[ventana, "y_dir"].to_numpy())
-        hw = LinearRegression().fit(
-            f.loc[ventana, HAR], f.loc[ventana, "y_logvol"])
-        yd = f.loc[bloque, "y_dir"].to_numpy()
-        yv = f.loc[bloque, "y_logvol"].to_numpy()
-        Zb = np.clip(esc.transform(Xb), -10, 10)
+        # Dirección: logística estática vs. reentrenada con los últimos 3 años
+        fila["MCC_logit_estatico"] = matthews_corrcoef(yd_b, art["logit"].predict(X_b))
+        lw = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000))
+        lw.fit(f.loc[ventana, FEATURES_TABULARES].values, f.loc[ventana, "y_dir"].values)
+        fila["MCC_logit_walkforward"] = matthews_corrcoef(
+            yd_b, lw.predict(f.loc[bloque, FEATURES_TABULARES].values))
+        # SGD online: solo se ha actualizado con meses anteriores ya observables
+        fila["MCC_sgd_online"] = matthews_corrcoef(yd_b, sgd.predict(X_b))
+
+        # Volatilidad: HAR estático vs. HAR reentrenado
+        fila["RMSE_HAR_estatico"] = np.sqrt(mean_squared_error(
+            yv_b, art["har"].predict(f.loc[bloque, HAR].values)))
+        hw = LinearRegression().fit(f.loc[ventana, HAR].values, f.loc[ventana, "y_logvol"].values)
+        fila["RMSE_HAR_walkforward"] = np.sqrt(mean_squared_error(
+            yv_b, hw.predict(f.loc[bloque, HAR].values)))
+
+        filas.append((fila, bloque, yv_b))
+
+    # GRU de volatilidad: una copia congelada (estática) y otra que se ajusta
+    # mes a mes (aprendizaje incremental por ajuste fino)
+    gru_est = copy.deepcopy(art["modelo_gru_vol"])
+    gru_inc = copy.deepcopy(art["modelo_gru_vol"])
+    opt = torch.optim.Adam(gru_inc.parameters(), lr=3e-4)
+    perdida = torch.nn.MSELoss()
+    salida = []
+    for fila, bloque, yv_b in filas:
         Wb = crear_ventanas(S, pos[bloque], L)
-        pge = predecir(gru_est, Wb, "regresion") * sd + mu
-        pgi = predecir(gru_inc, Wb, "regresion") * sd + mu
-        p_he = artefactos["har"].predict(f.loc[bloque, HAR])
-        p_hw = hw.predict(f.loc[bloque, HAR])
-        fila = {
-            "mes": a.strftime("%Y-%m-%d"), "n": int(bloque.sum()),
-            "MCC_logit_estatico": matthews_corrcoef(yd, artefactos["logit"].predict(Zb)),
-            "MCC_logit_walkforward": matthews_corrcoef(yd, lw.predict(esc_w.transform(Xb))),
-            "MCC_sgd_online": matthews_corrcoef(yd, sgd.predict(Zb)),
-            "RMSE_HAR_estatico": np.sqrt(mean_squared_error(yv, p_he)),
-            "RMSE_HAR_walkforward": np.sqrt(mean_squared_error(yv, p_hw)),
-            "RMSE_GRU_estatica": np.sqrt(mean_squared_error(yv, pge)),
-            "RMSE_GRU_incremental": np.sqrt(mean_squared_error(yv, pgi)),
-        }
-        filas.append(fila)
-        pb = pd.DataFrame({
-            "fecha": f.index[bloque], "y_logvol": yv,
-            "HAR_estatico": p_he, "HAR_walkforward": p_hw,
-            "GRU_estatica": pge, "GRU_incremental": pgi,
-        })
-        predicciones.append(pb)
-
-        # Actualizar GRU DESPUÉS de predecir el bloque, con datos ya etiquetados.
-        fin_bloque = min(b, f.index[bloque].max() + pd.Timedelta(hours=1))
-        corte = fin_bloque - pd.Timedelta(hours=EMBARGO)
-        reciente = (f.index >= corte - pd.Timedelta(days=90)) & (f.index < corte)
-        ids = pos[reciente]
-        ids = ids[ids >= L - 1]
-        if len(ids) == 0:
-            continue
-        Wr = torch.from_numpy(crear_ventanas(S, ids, L))
-        yr = torch.from_numpy(
-            ((f["y_logvol"].to_numpy()[ids] - mu) / sd).astype(np.float32))
+        fila["RMSE_GRU_estatica"] = np.sqrt(mean_squared_error(
+            yv_b, predecir(gru_est, Wb, "regresion") * sd + mu))
+        fila["RMSE_GRU_incremental"] = np.sqrt(mean_squared_error(
+            yv_b, predecir(gru_inc, Wb, "regresion") * sd + mu))
+        # Tras el mes: ajuste fino con los ÚLTIMOS 90 días (incluye el mes recién
+        # terminado, salvo las 24 h finales cuyo objetivo aún no se conoce)
+        fin_mes = f.index[bloque].max() + pd.Timedelta(hours=1)
+        reciente = (f.index >= fin_mes - pd.Timedelta(days=90)) & \
+                   (f.index < fin_mes - pd.Timedelta(hours=EMBARGO))
+        Wr = torch.from_numpy(crear_ventanas(S, pos[reciente], L))
+        yr = torch.from_numpy(((f.loc[reciente, "y_logvol"].values - mu) / sd).astype(np.float32))
         gru_inc.train()
         for _ in range(1 if rapido else 2):
             orden = torch.randperm(len(Wr))
-            for i in range(0, len(Wr), LOTE):
-                j = orden[i:i + LOTE]
-                optim.zero_grad()
-                loss = perdida(gru_inc(Wr[j]), yr[j])
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(gru_inc.parameters(), 1.0)
-                optim.step()
+            for i in range(0, len(Wr), 256):
+                j = orden[i:i + 256]
+                opt.zero_grad()
+                perdida(gru_inc(Wr[j]), yr[j]).backward()
+                opt.step()
+        salida.append(fila)
 
-    wf = pd.DataFrame(filas).set_index("mes")
-    sufijo = "_PRUEBA" if rapido else ""
-    guardar_csv(wf, f"walkforward_{etiqueta}{sufijo}.csv")
-    p = pd.concat(predicciones, ignore_index=True)
-    p.to_csv(config.DIR_RESULTADOS / f"predicciones_walkforward_{etiqueta}{sufijo}.csv", index=False)
-    # Métrica agregada: sobre TODAS las predicciones, no media simple de RMSE mensuales.
-    resumen = pd.DataFrame({
-        nombre: metricas_vol(p["y_logvol"], p[nombre])
-        for nombre in ["HAR_estatico", "HAR_walkforward", "GRU_estatica", "GRU_incremental"]
-    }).T
-    guardar_csv(resumen, f"walkforward_resumen_{etiqueta}{sufijo}.csv")
-    print("\nWALK-FORWARD", etiqueta, "\n", wf.round(4).to_string())
-    print("\nRESUMEN WALK-FORWARD", etiqueta, "\n", resumen.round(4).to_string())
-    fig, ax = plt.subplots(figsize=(9, 3))
-    for nombre in ["HAR_estatico", "HAR_walkforward", "GRU_estatica", "GRU_incremental"]:
-        ax.plot(wf.index, wf["RMSE_" + nombre], marker="o", label=nombre)
-    ax.set_ylabel("RMSE log-volatilidad")
-    ax.legend(fontsize=8)
-    fig.autofmt_xdate()
+    wf = pd.DataFrame(salida).set_index("mes")
+    wf.loc["MEDIA"] = wf.mean(numeric_only=True)
+    wf.to_csv(config.DIR_RESULTADOS / "walkforward_validacion.csv")
+    print("\n=== Walk-forward mensual en validación ===")
+    print(wf.round(4).to_string())
+
+    # Figura: RMSE mensual estático vs incremental
+    w = wf.drop(index="MEDIA")
+    fig, ax = plt.subplots(1, 2, figsize=(7.4, 2.4))
+    x = np.arange(len(w))
+    ax[0].plot(x, w["RMSE_HAR_estatico"], "o-", ms=3, color="#d9822b", label="HAR estático")
+    ax[0].plot(x, w["RMSE_HAR_walkforward"], "s--", ms=3, color="#d9822b", alpha=0.6, label="HAR walk-forward")
+    ax[0].plot(x, w["RMSE_GRU_estatica"], "o-", ms=3, color="#1f5f99", label="GRU estática")
+    ax[0].plot(x, w["RMSE_GRU_incremental"], "s--", ms=3, color="#1f5f99", alpha=0.6, label="GRU incremental")
+    ax[0].set_title("(a) Volatilidad: RMSE (log) por mes", fontsize=8)
+    ax[0].legend(fontsize=6, frameon=False)
+    ax[1].plot(x, w["MCC_logit_estatico"], "o-", ms=3, color="#1f5f99", label="Logística estática")
+    ax[1].plot(x, w["MCC_logit_walkforward"], "s--", ms=3, color="#1f5f99", alpha=0.6, label="Logística walk-forward")
+    ax[1].plot(x, w["MCC_sgd_online"], "^:", ms=3, color="#d9822b", label="SGD online")
+    ax[1].axhline(0, color="#888888", lw=0.7)
+    ax[1].set_title("(b) Dirección: MCC por mes", fontsize=8)
+    ax[1].legend(fontsize=6, frameon=False)
+    for a_ in ax:
+        a_.set_xticks(x[::2])
+        a_.set_xticklabels(w.index[::2], rotation=45, fontsize=6)
+        a_.spines[["top", "right"]].set_visible(False)
     fig.tight_layout()
-    fig.savefig(config.DIR_FIGURAS / f"walkforward_{etiqueta}{sufijo}.pdf")
+    fig.savefig(config.DIR_FIGURAS / "fig4_walkforward.pdf")
     plt.close(fig)
     return wf
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Experimentos Bitcoin")
-    parser.add_argument("--rapido", action="store_true", help="Prueba de funcionamiento, NO resultados finales")
-    parser.add_argument("--fase", choices=["validacion", "test", "todo"], default="validacion")
-    parser.add_argument("--semilla", type=int, default=config.SEMILLA)
-    args = parser.parse_args()
-    torch.set_num_threads(min(8, torch.get_num_threads()))
-    config.fijar_semillas(args.semilla)
-    config.DIR_RESULTADOS.mkdir(parents=True, exist_ok=True)
-    config.DIR_FIGURAS.mkdir(parents=True, exist_ok=True)
-    f = pd.read_parquet(config.PARQUET_FEATURES).sort_index()
-    inicio_val, inicio_test = limites(f)
-    print(f"Datos: {len(f):,} | Validacion: {inicio_val} a {inicio_test} | Test: {inicio_test} a {f.index.max()}")
-    print("AVISO: --rapido es una prueba; sus resultados NO son para el informe.")
-    if args.fase in ("validacion", "todo"):
-        art = estaticos(f, inicio_val, inicio_test, "validacion", args.rapido, args.semilla)
-        walk_forward(f, art, inicio_val, inicio_test, "validacion", args.rapido)
-    if args.fase in ("test", "todo"):
-        # Tras fijar los hiperparámetros con validación, reajustamos con train+validación.
-        # El test no interviene en la selección ni en el escalado.
-        art = estaticos(f, inicio_test, f.index.max() + pd.Timedelta(hours=1),
-                        "test", args.rapido, args.semilla)
-        walk_forward(f, art, inicio_test, f.index.max() + pd.Timedelta(hours=1),
-                     "test", args.rapido)
-    manifiesto = {
-        "fase": args.fase, "rapido": args.rapido, "semilla": args.semilla,
-        "inicio_validacion": str(inicio_val), "inicio_test": str(inicio_test),
-        "fin_datos": str(f.index.max()), "horizonte_vol_h": EMBARGO,
-        "ventana_rnn_h": config.VENTANA_RNN,
-        "nota": "Los resultados PRUEBA no deben incluirse como resultados finales.",
-    }
-    sufijo = "_PRUEBA" if args.rapido else ""
-    with open(config.DIR_RESULTADOS / f"config_ejecucion_{args.fase}{sufijo}.json",
-              "w", encoding="utf-8") as salida:
-        json.dump(manifiesto, salida, indent=2, ensure_ascii=False)
-    print("\nTerminado. Resultados guardados en resultados/ y figuras/.")
-
-
 if __name__ == "__main__":
-    main()
+    p = argparse.ArgumentParser()
+    p.add_argument("--rapido", action="store_true")
+    args = p.parse_args()
+    torch.set_num_threads(8)
+    config.fijar_semillas()
+    config.DIR_RESULTADOS.mkdir(exist_ok=True)
+    config.DIR_FIGURAS.mkdir(exist_ok=True)
+    f = pd.read_parquet(config.PARQUET_FEATURES)
+    art = estaticos(f, rapido=args.rapido)
+    walk_forward(f, art, rapido=args.rapido)
